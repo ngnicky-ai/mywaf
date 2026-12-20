@@ -70,17 +70,13 @@ func (l *limiter) allow(ip string, max int, d time.Duration) (ok, first bool) {
 
 // ---------- WAF 프록시 ----------
 
-type proxyHolder struct {
-	backend string
-	rp      *httputil.ReverseProxy
-}
-
 type WAF struct {
 	rules *RuleStore
 	pol   *PolicyStore
 	ev    *EventStore
 	rl    *limiter
-	ph    atomic.Pointer[proxyHolder]
+	// proxies 는 백엔드 주소별 리버스 프록시 캐시다 (보호 대상마다 백엔드가 다르다).
+	proxies sync.Map
 	// loopToken 은 이 프로세스가 백엔드로 보내는 요청에 붙이는 임의 값이다.
 	// 같은 값을 단 요청이 다시 들어오면 백엔드 주소가 MyWAF 자신을 가리키는 것이다.
 	loopToken string
@@ -94,14 +90,13 @@ func NewWAF(rules *RuleStore, pol *PolicyStore, ev *EventStore) *WAF {
 	return &WAF{rules: rules, pol: pol, ev: ev, rl: newLimiter(), loopToken: randHex(16)}
 }
 
-// proxy 는 정책의 백엔드 주소로 가는 리버스 프록시를 돌려준다.
-// 콘솔에서 백엔드를 바꾸면 다음 요청부터 새 프록시가 만들어진다.
-func (w *WAF) proxy() *httputil.ReverseProxy {
-	backend := w.pol.Get().Backend
-	if h := w.ph.Load(); h != nil && h.backend == backend {
-		return h.rp
+// proxy 는 백엔드 주소로 가는 리버스 프록시를 돌려준다.
+// 콘솔에서 보호 대상의 백엔드를 바꾸면 다음 요청부터 새 주소의 프록시를 쓴다.
+func (w *WAF) proxy(backend string) *httputil.ReverseProxy {
+	if v, ok := w.proxies.Load(backend); ok {
+		return v.(*httputil.ReverseProxy)
 	}
-	u, _ := url.Parse(backend) // Validate 에서 검증됨
+	u, _ := url.Parse(backend) // SiteManager.validate 에서 검증됨
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(u)
@@ -114,13 +109,13 @@ func (w *WAF) proxy() *httputil.ReverseProxy {
 			http.Error(rw, "502 Bad Gateway - 보호 대상 서버에 연결할 수 없습니다", http.StatusBadGateway)
 		},
 	}
-	w.ph.Store(&proxyHolder{backend, rp})
-	return rp
+	v, _ := w.proxies.LoadOrStore(backend, rp)
+	return v.(*httputil.ReverseProxy)
 }
 
-func (w *WAF) newEvent(r *http.Request, ip string, p *Policy, body []byte, v Verdict) *Event {
+func (w *WAF) newEvent(r *http.Request, site *Site, ip string, p *Policy, body []byte, v Verdict) *Event {
 	return &Event{
-		ID: newID(), Time: time.Now(), ClientIP: ip, Method: r.Method, Host: r.Host,
+		ID: newID(), Time: time.Now(), Site: site.ID, SiteName: site.Name, ClientIP: ip, Method: r.Method, Host: r.Host,
 		URI: truncate(r.RequestURI, 2048), UA: truncate(r.UserAgent(), 512),
 		Action: v.Action, Score: v.Score, Mode: p.Mode, Category: primaryCategory(v.Matches),
 		Matches: v.Matches, Body: truncate(string(body), 1024),
@@ -154,30 +149,38 @@ func (s *statusWriter) Flush() {
 
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-func (w *WAF) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+// Serve 는 보호 대상 하나로 들어온 요청을 처리한다. 보호 대상마다 수신 포트가 다르고,
+// 모드를 따로 정할 수 있다(inherit 이면 전체 정책의 모드).
+func (w *WAF) Serve(rw http.ResponseWriter, r *http.Request, site *Site) {
 	// 0) 프록시 루프: 내가 보낸 요청이 되돌아왔다 → 중계하지 않고 끊는다 (이벤트도 남기지 않음)
 	if r.Header.Get(loopHeader) == w.loopToken {
 		now := time.Now().Unix()
 		if last := w.loopLog.Load(); now-last >= 10 && w.loopLog.CompareAndSwap(last, now) {
-			log.Printf("프록시 루프 감지: 백엔드 %s 가 MyWAF 자신을 가리킵니다 — 정책의 보호 대상 주소를 확인하세요", w.pol.Get().Backend)
+			log.Printf("프록시 루프 감지: 보호 대상 \"%s\" 의 주소 %s 가 MyWAF 자신을 가리킵니다", site.Name, site.Backend)
 		}
-		http.Error(rw, "508 Loop Detected - 보호 대상 주소가 MyWAF 자신을 가리킵니다. 관리 콘솔 정책에서 보호 대상 서버 주소를 확인하세요.", http.StatusLoopDetected)
+		http.Error(rw, "508 Loop Detected - 보호 대상 주소가 MyWAF 자신을 가리킵니다. 관리 콘솔의 보호 대상 화면에서 주소를 확인하세요.", http.StatusLoopDetected)
 		return
 	}
 	p := w.pol.Get()
+	if site.Mode != "" && site.Mode != "inherit" {
+		pp := *p // 이 보호 대상에만 다른 모드를 적용 (나머지 정책은 공통)
+		pp.Mode = site.Mode
+		p = &pp
+	}
 	ip := clientIP(r)
+	px := w.proxy(site.Backend)
 
 	// 1) 신뢰 IP: 검사 없이 통과
 	if ipIn(p.allowNets, ip) {
-		w.ev.Count("pass")
-		w.proxy().ServeHTTP(rw, r)
+		w.ev.Count(site.ID, "pass")
+		px.ServeHTTP(rw, r)
 		return
 	}
 	// 2) 차단 IP: 모드와 무관하게 차단
 	if ipIn(p.blockNets, ip) {
 		v := Verdict{Action: "blocked", Matches: []Match{{Name: "IP 차단 목록", Category: "ipblock",
 			Severity: "high", Target: "REMOTE_ADDR", Value: ip, Mode: "block"}}}
-		e := w.newEvent(r, ip, p, nil, v)
+		e := w.newEvent(r, site, ip, p, nil, v)
 		e.Status = http.StatusForbidden
 		w.ev.Add(e)
 		blockPage(rw, e.Status, e.ID)
@@ -192,26 +195,26 @@ func (w *WAF) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			if p.Mode == "block" {
 				id := ""
 				if first {
-					e := w.newEvent(r, ip, p, nil, Verdict{Action: "blocked", Matches: []Match{m}})
+					e := w.newEvent(r, site, ip, p, nil, Verdict{Action: "blocked", Matches: []Match{m}})
 					e.Status = http.StatusTooManyRequests
 					w.ev.Add(e)
 					id = e.ID
 				} else {
-					w.ev.Count("blocked")
+					w.ev.Count(site.ID, "blocked")
 				}
 				blockPage(rw, http.StatusTooManyRequests, id)
 				return
 			}
 			if first {
-				e := w.newEvent(r, ip, p, nil, Verdict{Action: "detected", Matches: []Match{m}})
+				e := w.newEvent(r, site, ip, p, nil, Verdict{Action: "detected", Matches: []Match{m}})
 				w.ev.Add(e)
 			}
 		}
 	}
 	// 4) 전체 모드 off: 검사 없이 통과
 	if p.Mode == "off" {
-		w.ev.Count("pass")
-		w.proxy().ServeHTTP(rw, r)
+		w.ev.Count(site.ID, "pass")
+		px.ServeHTTP(rw, r)
 		return
 	}
 
@@ -247,19 +250,19 @@ func (w *WAF) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 
 	switch v.Action {
 	case "blocked":
-		e := w.newEvent(r, ip, p, body, v)
+		e := w.newEvent(r, site, ip, p, body, v)
 		e.Status = status
 		w.ev.Add(e)
 		blockPage(rw, status, e.ID)
 	case "detected":
 		sw := &statusWriter{ResponseWriter: rw}
-		w.proxy().ServeHTTP(sw, r)
-		e := w.newEvent(r, ip, p, body, v)
+		px.ServeHTTP(sw, r)
+		e := w.newEvent(r, site, ip, p, body, v)
 		e.Status = sw.status
 		w.ev.Add(e)
 	default:
-		w.ev.Count("pass")
-		w.proxy().ServeHTTP(rw, r)
+		w.ev.Count(site.ID, "pass")
+		px.ServeHTTP(rw, r)
 	}
 }
 

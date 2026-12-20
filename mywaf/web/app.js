@@ -18,9 +18,10 @@ const MODE_SUB = { off: '검사하지 않고 통과', detect: '기록만 하고 
 const RMODE = { inherit: '전체 따름', detect: '탐지만', block: '즉시 차단', off: '끔' };
 const SEV = { critical: '치명', high: '높음', medium: '보통', low: '낮음', info: '정보' };
 const ACT = { blocked: '차단', detected: '탐지', pass: '통과' };
-const VIEWS = { dashboard: '대시보드', logs: '실시간 로그', rules: '룰 관리', tester: '룰 테스터', policy: '정책', settings: '설정 · 감사' };
+const SMODE = { inherit: '전체 따름', detect: '탐지', block: '차단', off: '검사 끔' };
+const VIEWS = { dashboard: '대시보드', logs: '실시간 로그', sites: '보호 대상', rules: '룰 관리', tester: '룰 테스터', policy: '정책', settings: '설정 · 감사' };
 
-const state = { meta: null, view: null, range: 60, rules: [], policy: null, events: new Map(), es: null, dashTimer: null, dashPending: null, newCount: 0 };
+const state = { meta: null, view: null, range: 60, site: '', sites: [], rules: [], policy: null, events: new Map(), es: null, dashTimer: null, dashPending: null, newCount: 0 };
 
 /* ---------------- API ---------------- */
 async function api(method, path, body) {
@@ -57,7 +58,9 @@ async function enterApp() {
   state.policy = await api('GET', '/api/policy');
   $('#ver').textContent = 'v' + state.meta.version;
   $('#userTxt').textContent = state.meta.user;
+  state.sites = state.meta.sites;
   updateModeUI();
+  fillSiteSelects();
   fillCatSelect($('#fCat'));
   fillCatSelect($('#rCat'), true);
   startStream();
@@ -68,6 +71,23 @@ function fillCatSelect(sel, rulesOnly) {
   const keys = rulesOnly ? state.meta.categories : [...state.meta.categories, 'ipblock', 'ratelimit'];
   sel.length = 1;
   for (const k of keys) sel.add(new Option(CAT[k] || k, k));
+}
+
+/* 보호 대상 ID → 이름. 지워진 대상은 기록 당시 이름, 1.0 기록(빈 ID)은 기본 사이트 */
+function siteName(id, recorded) {
+  const k = id || 'default';
+  const s = state.sites.find((x) => x.id === k);
+  return s ? s.name : recorded || (k === 'default' ? '기본 사이트' : k);
+}
+
+function fillSiteSelects() {
+  for (const sel of [$('#dSite'), $('#fSite')]) {
+    const cur = sel.value;
+    sel.length = 1;
+    for (const s of state.sites) sel.add(new Option(`${s.name} (:${s.port})`, s.id));
+    sel.value = state.sites.some((s) => s.id === cur) ? cur : '';
+  }
+  if (!state.sites.some((s) => s.id === state.site)) state.site = $('#dSite').value = '';
 }
 
 function route() {
@@ -82,7 +102,7 @@ function showView(v) {
   $('#viewTitle').textContent = VIEWS[v];
   clearInterval(state.dashTimer);
   if (v === 'logs') { state.newCount = 0; updateBadge(); }
-  const loaders = { dashboard: loadDash, logs: loadLogs, rules: loadRules, policy: loadPolicy, settings: loadSettings, tester: async () => {} };
+  const loaders = { dashboard: loadDash, logs: loadLogs, sites: loadSites, rules: loadRules, policy: loadPolicy, settings: loadSettings, tester: async () => {} };
   loaders[v]().catch((e) => toast(e.message, true));
   if (v === 'dashboard') state.dashTimer = setInterval(() => loadDash().catch(() => {}), 10000);
 }
@@ -92,7 +112,8 @@ function updateModeUI() {
   const pill = $('#modePill');
   pill.className = 'pill ' + m;
   pill.textContent = '모드: ' + MODE[m];
-  $('#backendTxt').textContent = '보호 대상 ' + state.policy.backend;
+  const on = state.sites.filter((x) => x.listening).length;
+  $('#backendTxt').textContent = `보호 대상 ${state.sites.length}개 · 수신 중 ${on}개`;
 }
 
 /* ---------------- 실시간 스트림 (SSE) ---------------- */
@@ -112,7 +133,7 @@ function setLive(on) {
 
 function onEvent(e) {
   state.events.set(e.id, e);
-  $('#ticker').innerHTML = `${chip(e.action)} <b>${esc(CAT[e.category] || e.category)}</b> · ${esc(e.client_ip)} · <span class="mono">${esc(trunc(e.uri, 80))}</span>`;
+  $('#ticker').innerHTML = `${chip(e.action)} <b>${esc(CAT[e.category] || e.category)}</b> · ${esc(siteName(e.site, e.site_name))} · ${esc(e.client_ip)} · <span class="mono">${esc(trunc(e.uri, 80))}</span>`;
   if (state.view === 'logs') {
     if ($('#fLive').checked && matchesFilter(e)) prependLog(e);
   } else {
@@ -143,18 +164,26 @@ function niceMax(v) {
 
 /* ---------------- 대시보드 ---------------- */
 async function loadDash() {
-  const [s, pol] = await Promise.all([api('GET', '/api/stats?range=' + state.range), api('GET', '/api/policy')]);
+  const qs = new URLSearchParams({ range: state.range });
+  if (state.site) qs.set('site', state.site);
+  const [s, pol, sites] = await Promise.all([api('GET', '/api/stats?' + qs), api('GET', '/api/policy'), api('GET', '/api/sites')]);
   state.policy = pol;
+  state.sites = sites;
+  fillSiteSelects();
   updateModeUI();
   $('#kTotal').textContent = fmtN(s.total);
   $('#kRate').textContent = `분당 평균 ${fmtN(Math.round(s.total / s.range))}건`;
   $('#kDet').textContent = fmtN(s.detected);
   $('#kBlk').textContent = fmtN(s.blocked);
   $('#kRatio').textContent = s.total ? (((s.detected + s.blocked) / s.total) * 100).toFixed(1) + '%' : '0%';
+  // 특정 보호 대상을 보고 있으면 그 대상에 실제로 적용되는 모드를 보여 준다
+  const sel = state.sites.find((x) => x.id === state.site);
+  const eff = sel && sel.mode !== 'inherit' ? sel.mode : pol.mode;
   const km = $('#kMode');
-  km.className = 'kpi mode ' + pol.mode;
-  $('#kModeVal').textContent = MODE[pol.mode];
-  $('#kModeSub').textContent = MODE_SUB[pol.mode] + ` · 임계 ${pol.threshold}점`;
+  km.className = 'kpi mode ' + eff;
+  $('#kModeVal').textContent = MODE[eff];
+  $('#kModeSub').textContent = (sel && sel.mode !== 'inherit' ? '이 대상만 따로 지정 · ' : '') + MODE_SUB[eff] + ` · 임계 ${pol.threshold}점`;
+  drawSites(s);
   drawTimeline($('#chartTimeline'), s.timeline);
   drawCats($('#chartCats'), s.categories);
   drawTopIPs(s.top_ips, pol);
@@ -170,9 +199,9 @@ async function loadDash() {
 }
 
 function drawTimeline(el, pts) {
-  const W = Math.max(el.clientWidth, 320), H = 240, pl = 46, pr = 10, pt = 10, pb = 26;
-  const iw = W - pl - pr, ih = H - pt - pb;
   const max = niceMax(Math.max(4, ...pts.map((p) => p.total)));
+  const W = Math.max(el.clientWidth, 320), H = 240, pl = Math.max(46, 14 + fmtN(max).length * 7.5), pr = 10, pt = 10, pb = 26; // 왼쪽 여백은 눈금 글자 길이에 맞춤
+  const iw = W - pl - pr, ih = H - pt - pb;
   const n = pts.length, bw = iw / n, gap = n > 60 ? 1 : 2;
   let s = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="시간대별 요청 막대 그래프">`;
   for (let i = 0; i <= 4; i++) {
@@ -193,6 +222,24 @@ function drawTimeline(el, pts) {
   const every = Math.ceil(n / 7);
   pts.forEach((p, i) => { if (i % every === 0) s += `<text x="${(pl + i * bw + bw / 2).toFixed(1)}" y="${H - 7}" class="ax" text-anchor="middle">${hhmm(p.t)}</text>`; });
   el.innerHTML = s + '</svg>';
+}
+
+function drawSites(s) {
+  const tally = s.sites || [];
+  const by = Object.fromEntries(tally.map((t) => [t.key, t]));
+  const rows = state.sites.map((x) => ({ x, t: by[x.id] || { total: 0, detected: 0, blocked: 0 } }));
+  // 지워진 보호 대상의 기록도 기간 안에 있으면 보여 준다
+  for (const t of tally) if (!state.sites.some((x) => x.id === t.key)) rows.push({ x: { id: t.key, name: (t.name || t.key) + ' (삭제됨)', port: '-', backend: '' }, t });
+  // 1.1 이전 집계에는 보호 대상 구분이 없다 — 합계가 맞도록 따로 한 줄
+  if (!state.site) {
+    const sum = (k) => tally.reduce((a, t) => a + t[k], 0);
+    const rest = { total: s.total - sum('total'), detected: s.detected - sum('detected'), blocked: s.blocked - sum('blocked') };
+    if (rest.total > 0) rows.push({ x: { id: '', name: '구분 없음 (1.1 이전 기록)', port: '-', backend: '', nofilter: true }, t: rest });
+  }
+  $('#tSites').innerHTML = rows.length
+    ? '<thead><tr><th>보호 대상</th><th>WAF 포트</th><th>실제 서버</th><th class="num">요청</th><th class="num">탐지</th><th class="num">차단</th><th class="num">공격 비율</th></tr></thead><tbody>' +
+      rows.map(({ x, t }) => `<tr ${x.nofilter ? 'class="muted"' : `class="clickable ${x.id === state.site ? 'sel' : ''}" data-sitefilter="${esc(x.id)}"`}><td><b>${esc(x.name)}</b></td><td class="mono">${esc(x.port)}</td><td class="mono small">${esc(x.backend)}</td><td class="num">${fmtN(t.total)}</td><td class="num">${fmtN(t.detected)}</td><td class="num">${fmtN(t.blocked)}</td><td class="num">${t.total ? (((t.detected + t.blocked) / t.total) * 100).toFixed(1) + '%' : '-'}</td></tr>`).join('') + '</tbody>'
+    : '<tbody><tr><td class="empty">등록된 보호 대상이 없습니다</td></tr></tbody>';
 }
 
 function drawCats(el, cats) {
@@ -224,11 +271,12 @@ async function ipAction(ip, action) {
 function currentFilter() {
   const q = $('#fQ').value.trim();
   const m = q.match(/^rule:(\d+)$/i);
-  return { action: $('#fAction').value, category: $('#fCat').value, ip: $('#fIP').value.trim(), q: m ? '' : q, rule: m ? m[1] : '' };
+  return { site: $('#fSite').value, action: $('#fAction').value, category: $('#fCat').value, ip: $('#fIP').value.trim(), q: m ? '' : q, rule: m ? m[1] : '' };
 }
 
 function matchesFilter(e) {
   const f = currentFilter();
+  if (f.site && (e.site || 'default') !== f.site) return false;
   if (f.action && e.action !== f.action) return false;
   if (f.category && e.category !== f.category) return false;
   if (f.ip && e.client_ip !== f.ip) return false;
@@ -248,12 +296,12 @@ async function loadLogs() {
   const list = await api('GET', '/api/events?' + qs);
   for (const e of list) state.events.set(e.id, e);
   const tb = $('#tLogs tbody');
-  tb.innerHTML = list.length ? list.map(logRow).join('') : '<tr><td colspan="8" class="empty">조건에 맞는 이벤트가 없습니다</td></tr>';
+  tb.innerHTML = list.length ? list.map(logRow).join('') : '<tr><td colspan="9" class="empty">조건에 맞는 이벤트가 없습니다</td></tr>';
   $('#logCount').textContent = `${fmtN(list.length)}건 표시 (최신순, 최대 300건)`;
 }
 
 function logRow(e) {
-  return `<tr data-id="${esc(e.id)}"><td class="mono nowrap">${esc(fmtDT(e.time))}</td><td>${chip(e.action)}</td><td class="mono">${esc(e.client_ip)}</td><td class="mono">${esc(e.method)}</td><td class="mono uri" title="${esc(e.uri)}">${esc(e.uri)}</td><td>${catTag(e.category)}</td><td class="num mono">${e.score}</td><td class="num mono">${e.status || '-'}</td></tr>`;
+  return `<tr data-id="${esc(e.id)}"><td class="mono nowrap">${esc(fmtDT(e.time))}</td><td>${chip(e.action)}</td><td class="nowrap">${esc(siteName(e.site, e.site_name))}</td><td class="mono">${esc(e.client_ip)}</td><td class="mono">${esc(e.method)}</td><td class="mono uri" title="${esc(e.uri)}">${esc(e.uri)}</td><td>${catTag(e.category)}</td><td class="num mono">${e.score}</td><td class="num mono">${e.status || '-'}</td></tr>`;
 }
 
 function prependLog(e) {
@@ -272,10 +320,11 @@ function openEvent(id) {
   $('#dBody').innerHTML = `
     <dl class="kv">
       <dt>시간</dt><dd class="mono">${esc(new Date(e.time).toLocaleString('ko-KR', { hour12: false }))}</dd>
+      <dt>보호 대상</dt><dd>${esc(siteName(e.site, e.site_name))}</dd>
       <dt>출발 IP</dt><dd class="mono">${esc(e.client_ip)} ${blocked ? '<span class="tag">차단 목록에 있음</span>' : ''}</dd>
       <dt>요청</dt><dd class="mono">${esc(e.method)} ${esc(e.host)}${esc(e.uri)}</dd>
       <dt>User-Agent</dt><dd class="mono">${esc(e.ua) || '<span class="muted">(없음)</span>'}</dd>
-      <dt>판정</dt><dd>${chip(e.action)} 응답 <b class="mono">${e.status || '-'}</b> · 당시 모드 ${esc(MODE[e.mode] || e.mode)}</dd>
+      <dt>판정</dt><dd>${chip(e.action)} 응답 <b class="mono">${e.status || '-'}</b> · 적용 모드 ${esc(MODE[e.mode] || e.mode)}</dd>
       <dt>점수</dt><dd><b class="mono">${e.score}</b>점 (임계 ${state.policy.threshold}점) · 대표 유형 ${catTag(e.category)}</dd>
     </dl>
     <div class="sec-t">걸린 룰 ${e.matches.length}개</div>
@@ -415,7 +464,6 @@ async function loadPolicy() {
   $('#pRlOn').checked = p.rate_limit.enabled;
   $('#pRlN').value = p.rate_limit.requests;
   $('#pRlW').value = p.rate_limit.window_sec;
-  $('#pBackend').value = p.backend;
   $('#pBlock').value = p.block_ips.join('\n');
   $('#pAllow').value = p.allow_ips.join('\n');
   $('#pAdmin').value = p.admin_allow.join('\n');
@@ -427,7 +475,7 @@ const lines = (s) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
 async function savePolicy(patch) {
   const p = {
     ...state.policy,
-    threshold: Number($('#pThr').value), body_limit: Number($('#pBody').value) * 1024, backend: $('#pBackend').value.trim(),
+    threshold: Number($('#pThr').value), body_limit: Number($('#pBody').value) * 1024,
     rate_limit: { enabled: $('#pRlOn').checked, requests: Number($('#pRlN').value), window_sec: Number($('#pRlW').value) },
     block_ips: lines($('#pBlock').value), allow_ips: lines($('#pAllow').value), admin_allow: lines($('#pAdmin').value),
     ...patch,
@@ -445,6 +493,76 @@ async function setMode(mode) {
   toast('모드 변경: ' + MODE[mode] + ' — 즉시 적용됨');
 }
 
+/* ---------------- 보호 대상 ---------------- */
+async function loadSites() {
+  state.sites = await api('GET', '/api/sites');
+  fillSiteSelects();
+  updateModeUI();
+  renderSites();
+}
+
+function siteStatus(x) {
+  if (!x.enabled) return '<span class="tag">중지</span>';
+  if (x.listening) return '<span class="chip pass">수신 중</span>';
+  return `<span class="chip blocked" title="${esc(x.error)}">오류</span><div class="small err-txt">${esc(trunc(x.error, 80))}</div>`;
+}
+
+function renderSites() {
+  const on = state.sites.filter((x) => x.listening).length;
+  $('#sCount').textContent = `보호 대상 ${state.sites.length}개 · 수신 중 ${on}개 · 전체 정책 모드: ${MODE[state.policy.mode]}`;
+  const host = location.hostname;
+  $('#tSiteList tbody').innerHTML = state.sites.map((x) => `
+    <tr class="${x.enabled ? '' : 'off'}" data-id="${esc(x.id)}">
+      <td><label class="switch" title="사용/중지"><input type="checkbox" data-act="toggle" ${x.enabled ? 'checked' : ''} aria-label="${esc(x.name)} 사용"><span></span></label></td>
+      <td><b>${esc(x.name)}</b>${x.note ? `<div class="muted small">${esc(x.note)}</div>` : ''}</td>
+      <td class="mono"><a href="http://${esc(host)}:${x.port}/" target="_blank" rel="noopener">${esc(host)}:${x.port}</a></td>
+      <td class="muted">→</td>
+      <td class="mono small">${esc(x.backend)}</td>
+      <td><select data-act="mode" aria-label="${esc(x.name)} 모드">${Object.entries(SMODE).map(([k, v]) => `<option value="${k}" ${k === x.mode ? 'selected' : ''}>${v}${k === 'inherit' ? ` (${MODE[state.policy.mode]})` : ''}</option>`).join('')}</select></td>
+      <td>${siteStatus(x)}</td>
+      <td class="num">${fmtN(x.total)}</td><td class="num">${fmtN(x.detected)}</td><td class="num">${fmtN(x.blocked)}</td>
+      <td class="nowrap"><button class="btn sm ghost" data-act="logs">로그</button> <button class="btn sm ghost" data-act="edit">편집</button> <button class="btn sm danger" data-act="del">삭제</button></td>
+    </tr>`).join('') || '<tr><td colspan="11" class="empty">등록된 보호 대상이 없습니다. <b>+ 보호 대상 추가</b>로 등록하세요.</td></tr>';
+}
+
+async function saveSite(x, isNew) {
+  const out = isNew ? await api('POST', '/api/sites', x) : await api('PUT', '/api/sites/' + x.id, x);
+  await loadSites();
+  return out;
+}
+
+function openSiteEditor(site) {
+  const isNew = !site;
+  const used = state.sites.map((x) => x.port);
+  let port = 8091;
+  while (used.includes(port) || port === 9090) port++;
+  const x = site || { id: '', name: '', port, backend: 'http://127.0.0.1:', mode: 'inherit', enabled: true, note: '' };
+  $('#mTitle').textContent = isNew ? '보호 대상 추가' : `보호 대상 편집 — ${x.name}`;
+  $('#mErr').textContent = '';
+  $('#mBody').innerHTML = `<div class="form-grid">
+    ${ruleField('sName', '이름', `<input id="sName" value="${esc(x.name)}" maxlength="40" placeholder="예: bWAPP" required>`, 's2')}
+    ${ruleField('sEnabled', '사용', `<select id="sEnabled"><option value="1" ${x.enabled ? 'selected' : ''}>사용</option><option value="0" ${x.enabled ? '' : 'selected'}>중지</option></select>`)}
+    ${ruleField('sMode', '모드', `<select id="sMode">${Object.entries(SMODE).map(([k, v]) => `<option value="${k}" ${k === x.mode ? 'selected' : ''}>${v}${k === 'inherit' ? ` (${MODE[state.policy.mode]})` : ''}</option>`).join('')}</select>`)}
+    ${ruleField('sPort', 'WAF 포트', `<input id="sPort" type="number" min="1024" max="65535" value="${x.port}" required>`)}
+    ${ruleField('sBackend', '보호 대상 주소 (실제 웹 서버)', `<input id="sBackend" class="mono" value="${esc(x.backend)}" placeholder="http://127.0.0.1:8888" required>`, 's3')}
+    ${ruleField('sNote', '메모', `<input id="sNote" value="${esc(x.note || '')}" maxlength="200">`, 's4')}
+    <p class="muted small s4">사용자는 <span class="mono">http://${esc(location.hostname)}:<b id="sPortEcho">${x.port}</b>/</span> 로 접속하고, MyWAF가 검사한 뒤 보호 대상 주소로 중계합니다.
+      WAF 포트는 1024 이상이어야 하며 관리 콘솔(9090)·다른 보호 대상과 겹칠 수 없습니다. 보호 대상 주소에 MyWAF 자신의 포트를 넣으면 거부됩니다.</p>
+  </div>`;
+  $('#sPort').addEventListener('input', () => { $('#sPortEcho').textContent = $('#sPort').value; });
+  $('#ruleForm').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const nx = { id: x.id, name: $('#sName').value, port: Number($('#sPort').value), backend: $('#sBackend').value.trim(), mode: $('#sMode').value, enabled: $('#sEnabled').value === '1', note: $('#sNote').value };
+    try {
+      const saved = await saveSite(nx, isNew);
+      $('#modal').classList.add('hidden');
+      toast(`보호 대상 "${saved.name}" 저장 — :${saved.port} → ${saved.backend}`);
+    } catch (e) { $('#mErr').textContent = e.message; }
+  };
+  $('#modal').classList.remove('hidden');
+  setTimeout(() => $('#sName').focus(), 0);
+}
+
 /* ---------------- 설정·감사 ---------------- */
 async function loadSettings() {
   const [m, audit] = await Promise.all([api('GET', '/api/meta'), api('GET', '/api/audit')]);
@@ -453,9 +571,8 @@ async function loadSettings() {
   $('#sysInfo').innerHTML = `
     <dt>버전</dt><dd class="mono">MyWAF ${esc(m.version)}</dd>
     <dt>가동 시간</dt><dd>${d}일 ${h}시간 ${mi}분</dd>
-    <dt>프록시 주소</dt><dd class="mono">${esc(m.proxy_addr)}</dd>
     <dt>콘솔 주소</dt><dd class="mono">${esc(m.admin_addr)}</dd>
-    <dt>보호 대상</dt><dd class="mono">${esc(m.backend)}</dd>
+    <dt>보호 대상</dt><dd>${m.sites.map((x) => `<div class="mono small">:${x.port} → ${esc(x.backend)} <span class="muted">${esc(x.name)}${x.listening ? '' : ' · 수신 안 함'}</span></div>`).join('') || '없음'}</dd>
     <dt>모드 · 임계</dt><dd>${esc(MODE[m.mode])} · ${m.threshold}점</dd>
     <dt>룰</dt><dd>${m.rules_enabled} / ${m.rules_total}개 사용</dd>
     <dt>메모리 이벤트</dt><dd>${fmtN(m.events_in_memory)}건 (최대 20,000)</dd>`;
@@ -502,10 +619,41 @@ function bind() {
     loadDash().catch((e) => toast(e.message, true));
   });
 
+  $('#dSite').addEventListener('change', () => { state.site = $('#dSite').value; loadDash().catch((e) => toast(e.message, true)); });
+
+  // 보호 대상
+  $('#sNew').addEventListener('click', () => openSiteEditor(null));
+  $('#tSiteList tbody').addEventListener('change', async (ev) => {
+    const tr = ev.target.closest('tr[data-id]');
+    if (!tr) return;
+    const x = state.sites.find((s) => s.id === tr.dataset.id);
+    const act = ev.target.dataset.act;
+    const nx = { ...x };
+    if (act === 'toggle') {
+      nx.enabled = ev.target.checked;
+      if (!nx.enabled && !confirm(`"${x.name}" 을(를) 중지할까요?\n포트 ${x.port} 를 닫으므로 이 주소로 오는 접속이 끊깁니다.`)) { renderSites(); return; }
+    } else if (act === 'mode') nx.mode = ev.target.value;
+    else return;
+    try {
+      await saveSite(nx, false);
+      toast(`${x.name}: ${act === 'toggle' ? (nx.enabled ? '사용 — 포트 ' + x.port + ' 열림' : '중지 — 포트 ' + x.port + ' 닫힘') : '모드 ' + SMODE[nx.mode]} — 즉시 적용됨`);
+    } catch (e) { toast(e.message, true); loadSites(); }
+  });
+  $('#tSiteList tbody').addEventListener('click', async (ev) => {
+    const b = ev.target.closest('button[data-act]');
+    if (!b) return;
+    const x = state.sites.find((s) => s.id === b.closest('tr').dataset.id);
+    if (b.dataset.act === 'edit') openSiteEditor(x);
+    if (b.dataset.act === 'logs') { for (const s of ['#fAction', '#fCat', '#fIP', '#fQ']) $(s).value = ''; $('#fSite').value = x.id; location.hash = '#logs'; }
+    if (b.dataset.act === 'del' && confirm(`보호 대상 "${x.name}" (:${x.port} → ${x.backend}) 을(를) 삭제할까요?\n포트 ${x.port} 가 닫힙니다. 지난 로그는 남습니다.\n잠시 멈추려면 삭제 대신 "사용" 스위치를 끄세요.`)) {
+      try { await api('DELETE', '/api/sites/' + x.id); await loadSites(); toast(`보호 대상 "${x.name}" 삭제`); } catch (e) { toast(e.message, true); }
+    }
+  });
+
   // 로그 필터
   $('#fApply').addEventListener('click', () => loadLogs().catch((e) => toast(e.message, true)));
-  $('#fReset').addEventListener('click', () => { for (const s of ['#fAction', '#fCat', '#fIP', '#fQ']) $(s).value = ''; loadLogs(); });
-  for (const s of ['#fAction', '#fCat']) $(s).addEventListener('change', () => loadLogs());
+  $('#fReset').addEventListener('click', () => { for (const s of ['#fSite', '#fAction', '#fCat', '#fIP', '#fQ']) $(s).value = ''; loadLogs(); });
+  for (const s of ['#fSite', '#fAction', '#fCat']) $(s).addEventListener('change', () => loadLogs());
   for (const s of ['#fIP', '#fQ']) $(s).addEventListener('keydown', (ev) => { if (ev.key === 'Enter') loadLogs(); });
   $('#tLogs tbody').addEventListener('click', (ev) => { const tr = ev.target.closest('tr[data-id]'); if (tr) openEvent(tr.dataset.id); });
 
@@ -559,9 +707,15 @@ function bind() {
 
   // 문서 전체 위임: 차단/해제, IP 필터, 룰 편집, 닫기
   document.addEventListener('click', async (ev) => {
-    const t = ev.target.closest('[data-block],[data-unblock],[data-ipfilter],[data-editrule],[data-rule],[data-close]');
+    const t = ev.target.closest('[data-block],[data-unblock],[data-ipfilter],[data-editrule],[data-rule],[data-sitefilter],[data-close]');
     if (!t) return;
     try {
+      if (t.dataset.sitefilter !== undefined) {
+        state.site = state.site === t.dataset.sitefilter ? '' : t.dataset.sitefilter; // 다시 누르면 전체 보기
+        $('#dSite').value = state.site;
+        await loadDash();
+        return;
+      }
       if (t.dataset.block) { await ipAction(t.dataset.block, 'add'); $('#drawer').classList.add('hidden'); }
       else if (t.dataset.unblock) { await ipAction(t.dataset.unblock, 'remove'); $('#drawer').classList.add('hidden'); }
       else if (t.dataset.ipfilter) {

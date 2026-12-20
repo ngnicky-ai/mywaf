@@ -22,10 +22,10 @@ type RateLimit struct {
 
 // Policy 는 WAF 전체 동작 정책이다.
 type Policy struct {
-	Mode       string    `json:"mode"`       // off | detect | block
-	Threshold  int       `json:"threshold"`  // 차단 임계 점수
-	Backend    string    `json:"backend"`    // 보호 대상 웹 서버
-	BodyLimit  int64     `json:"body_limit"` // 검사할 최대 본문 크기(byte)
+	Mode       string    `json:"mode"`              // off | detect | block
+	Threshold  int       `json:"threshold"`         // 차단 임계 점수
+	Backend    string    `json:"backend,omitempty"` // 1.0 의 단일 보호 대상 (지금은 sites.json 으로 옮겨 감)
+	BodyLimit  int64     `json:"body_limit"`        // 검사할 최대 본문 크기(byte)
 	RateLimit  RateLimit `json:"rate_limit"`
 	AllowIPs   []string  `json:"allow_ips"`   // 검사 제외(신뢰) IP
 	BlockIPs   []string  `json:"block_ips"`   // 무조건 차단 IP
@@ -40,7 +40,6 @@ func defaultPolicy() *Policy {
 	return &Policy{
 		Mode:       "detect",
 		Threshold:  5,
-		Backend:    "http://127.0.0.1:8080",
 		BodyLimit:  1 << 20,
 		RateLimit:  RateLimit{Enabled: false, Requests: 100, Window: 10},
 		AllowIPs:   []string{},
@@ -105,10 +104,6 @@ func (p *Policy) Validate() error {
 	if p.Threshold < 1 || p.Threshold > 1000 {
 		return errors.New("임계 점수는 1~1000 사이여야 합니다")
 	}
-	u, err := url.Parse(p.Backend)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return errors.New("백엔드 주소는 http(s)://호스트:포트 형식이어야 합니다")
-	}
 	if p.BodyLimit < 1024 || p.BodyLimit > 100<<20 {
 		return errors.New("본문 검사 한도는 1KB~100MB 사이여야 합니다")
 	}
@@ -116,6 +111,7 @@ func (p *Policy) Validate() error {
 		return errors.New("요청 수 제한 값은 1 이상이어야 합니다")
 	}
 	p.AllowIPs, p.BlockIPs, p.AdminAllow = cleanList(p.AllowIPs), cleanList(p.BlockIPs), cleanList(p.AdminAllow)
+	var err error
 	if p.allowNets, err = parseNets(p.AllowIPs); err != nil {
 		return err
 	}

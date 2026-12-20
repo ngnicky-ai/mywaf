@@ -210,3 +210,8 @@ pre.box{background:var(--bg);border:1px solid var(--line);border-radius:8px;padd
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 #policyForm{display:flex;flex-direction:column;gap:16px}
+.form-grid .s3{grid-column:span 3}
+.tbl tr.sel td{background:var(--panel-2)}
+.tbl tr.sel td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.err-txt{color:var(--block);margin-top:3px;max-width:240px;white-space:normal}
+#dSite{margin-left:8px}

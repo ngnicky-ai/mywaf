@@ -71,8 +71,8 @@ type AuditEntry struct {
 
 type Admin struct {
 	waf       *WAF
+	sites     *SiteManager
 	dir       string
-	proxyAddr string
 	adminAddr string
 
 	mu       sync.Mutex
@@ -90,8 +90,8 @@ type ctxKey struct{}
 const sessionCookie = "mywaf_session"
 const sessionTTL = 8 * time.Hour
 
-func NewAdmin(dir string, waf *WAF, proxyAddr, adminAddr string, web fs.FS) (*Admin, error) {
-	a := &Admin{waf: waf, dir: dir, proxyAddr: proxyAddr, adminAddr: adminAddr,
+func NewAdmin(dir string, waf *WAF, sites *SiteManager, adminAddr string, web fs.FS) (*Admin, error) {
+	a := &Admin{waf: waf, sites: sites, dir: dir, adminAddr: adminAddr,
 		users: map[string]*User{}, sessions: map[string]*session{}, fails: map[string]*failRec{}}
 
 	var list []*User
@@ -131,6 +131,10 @@ func NewAdmin(dir string, waf *WAF, proxyAddr, adminAddr string, web fs.FS) (*Ad
 	m.HandleFunc("PUT /api/rules/{id}", a.auth(false, a.ruleUpdate))
 	m.HandleFunc("DELETE /api/rules/{id}", a.auth(false, a.ruleDelete))
 	m.HandleFunc("POST /api/rules/test", a.auth(false, a.ruleTest))
+	m.HandleFunc("GET /api/sites", a.auth(false, a.sitesList))
+	m.HandleFunc("POST /api/sites", a.auth(false, a.siteCreate))
+	m.HandleFunc("PUT /api/sites/{id}", a.auth(false, a.siteUpdate))
+	m.HandleFunc("DELETE /api/sites/{id}", a.auth(false, a.siteDelete))
 	m.HandleFunc("GET /api/policy", a.auth(false, a.policyGet))
 	m.HandleFunc("PUT /api/policy", a.auth(false, a.policyPut))
 	m.HandleFunc("POST /api/ipblock", a.auth(false, a.ipblock))
@@ -380,7 +384,7 @@ func (a *Admin) meta(w http.ResponseWriter, r *http.Request) {
 	p := a.waf.pol.Get()
 	respond(w, 200, map[string]any{
 		"version": Version, "uptime_sec": int(time.Since(startTime).Seconds()),
-		"proxy_addr": a.proxyAddr, "admin_addr": a.adminAddr, "backend": p.Backend, "mode": p.Mode,
+		"admin_addr": a.adminAddr, "sites": a.sites.List(), "mode": p.Mode,
 		"threshold": p.Threshold, "rules_total": len(rules), "rules_enabled": enabled,
 		"events_in_memory": a.waf.ev.Len(), "user": userOf(r),
 		"categories": validCategories, "targets": validTargets, "transforms": validTransforms,
@@ -393,7 +397,7 @@ func (a *Admin) stats(w http.ResponseWriter, r *http.Request) {
 	if m != 60 && m != 360 && m != 1440 {
 		m = 60
 	}
-	respond(w, 200, a.waf.ev.Stats(m))
+	respond(w, 200, a.waf.ev.Stats(m, r.URL.Query().Get("site")))
 }
 
 func (a *Admin) events(w http.ResponseWriter, r *http.Request) {
@@ -403,7 +407,7 @@ func (a *Admin) events(w http.ResponseWriter, r *http.Request) {
 		lim = 200
 	}
 	rid, _ := strconv.Atoi(q.Get("rule"))
-	respond(w, 200, a.waf.ev.Query(EventFilter{IP: q.Get("ip"), Category: q.Get("category"),
+	respond(w, 200, a.waf.ev.Query(EventFilter{Site: q.Get("site"), IP: q.Get("ip"), Category: q.Get("category"),
 		Action: q.Get("action"), Q: q.Get("q"), RuleID: rid, Limit: lim}))
 }
 
@@ -579,10 +583,7 @@ func (a *Admin) policyPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	me := clientIP(r)
-	if err := checkNotSelf(in.Backend, a.proxyAddr, a.adminAddr); err != nil {
-		fail(w, 400, err.Error())
-		return
-	}
+	in.Backend = "" // 보호 대상은 /api/sites 에서 관리한다
 	old, nw, err := a.waf.pol.Update(func(p *Policy) error {
 		*p = in
 		return nil
@@ -602,9 +603,6 @@ func (a *Admin) policyPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if old.Threshold != nw.Threshold {
 		ch = append(ch, fmt.Sprintf("임계값 %d→%d", old.Threshold, nw.Threshold))
-	}
-	if old.Backend != nw.Backend {
-		ch = append(ch, "백엔드 "+old.Backend+"→"+nw.Backend)
 	}
 	if old.RateLimit != nw.RateLimit {
 		ch = append(ch, fmt.Sprintf("요청 제한 %v %d회/%d초", nw.RateLimit.Enabled, nw.RateLimit.Requests, nw.RateLimit.Window))
@@ -668,4 +666,67 @@ func (a *Admin) auditList(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Unlock()
 	respond(w, 200, out)
+}
+
+// ---------- 보호 대상 ----------
+
+// siteView 는 보호 대상에 실행 상태와 최근 1시간 요청 집계를 붙인 것이다.
+type siteView struct {
+	SiteStatus
+	SiteTally
+}
+
+func (a *Admin) sitesList(w http.ResponseWriter, r *http.Request) {
+	tally := map[string]SiteTally{}
+	for _, s := range a.waf.ev.Stats(60, "").Sites {
+		tally[s.Key] = s.SiteTally
+	}
+	list := a.sites.List()
+	out := make([]siteView, 0, len(list))
+	for _, s := range list {
+		out = append(out, siteView{SiteStatus: s, SiteTally: tally[s.ID]})
+	}
+	respond(w, 200, out)
+}
+
+func siteDesc(s *Site) string {
+	return fmt.Sprintf("\"%s\" :%d → %s (모드 %s, %s)", s.Name, s.Port, s.Backend, s.Mode, onOff(s.Enabled))
+}
+
+func (a *Admin) siteCreate(w http.ResponseWriter, r *http.Request) {
+	var in Site
+	if !decode(w, r, &in) {
+		return
+	}
+	s, err := a.sites.Create(in)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.logAudit(r, "site.create", siteDesc(s))
+	respond(w, 200, s)
+}
+
+func (a *Admin) siteUpdate(w http.ResponseWriter, r *http.Request) {
+	var in Site
+	if !decode(w, r, &in) {
+		return
+	}
+	old, s, err := a.sites.Update(r.PathValue("id"), in)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.logAudit(r, "site.update", siteDesc(old)+" ⇒ "+siteDesc(s))
+	respond(w, 200, s)
+}
+
+func (a *Admin) siteDelete(w http.ResponseWriter, r *http.Request) {
+	s, err := a.sites.Delete(r.PathValue("id"))
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.logAudit(r, "site.delete", siteDesc(s))
+	respond(w, 200, map[string]bool{"ok": true})
 }

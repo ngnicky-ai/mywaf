@@ -16,6 +16,8 @@ import (
 type Event struct {
 	ID       string    `json:"id"`
 	Time     time.Time `json:"time"`
+	Site     string    `json:"site,omitempty"`      // 보호 대상 ID (1.0 이벤트는 비어 있음 = default)
+	SiteName string    `json:"site_name,omitempty"` // 기록 당시 이름 (보호 대상을 지워도 남도록)
 	ClientIP string    `json:"client_ip"`
 	Method   string    `json:"method"`
 	Host     string    `json:"host"`
@@ -24,18 +26,56 @@ type Event struct {
 	Action   string    `json:"action"` // detected | blocked
 	Status   int       `json:"status"` // 클라이언트가 받은 응답 코드
 	Score    int       `json:"score"`
-	Mode     string    `json:"mode"` // 당시 전체 모드
+	Mode     string    `json:"mode"` // 당시 적용된 모드 (보호 대상 모드 반영)
 	Category string    `json:"category"`
 	Matches  []Match   `json:"matches"`
 	Body     string    `json:"body,omitempty"`
 }
 
-// Bucket 은 1분 단위 요청 집계다 (정상 요청 포함).
+// Bucket 은 1분 단위 요청 집계다 (정상 요청 포함). Sites 는 보호 대상별 같은 집계다.
 type Bucket struct {
-	T        int64 `json:"t"` // unix minute
+	T        int64                 `json:"t"` // unix minute
+	Total    int64                 `json:"total"`
+	Detected int64                 `json:"detected"`
+	Blocked  int64                 `json:"blocked"`
+	Sites    map[string]*SiteTally `json:"sites,omitempty"`
+}
+
+type SiteTally struct {
 	Total    int64 `json:"total"`
 	Detected int64 `json:"detected"`
 	Blocked  int64 `json:"blocked"`
+}
+
+// siteKey 는 1.0 에서 남은 보호 대상 없는 기록을 기본 보호 대상으로 본다.
+func siteKey(id string) string {
+	if id == "" {
+		return "default"
+	}
+	return id
+}
+
+// tally 는 버킷 전체와 보호 대상별 집계를 함께 올린다.
+func (b *Bucket) tally(site, action string) {
+	if b.Sites == nil {
+		b.Sites = map[string]*SiteTally{}
+	}
+	k := siteKey(site)
+	t := b.Sites[k]
+	if t == nil {
+		t = &SiteTally{}
+		b.Sites[k] = t
+	}
+	b.Total++
+	t.Total++
+	switch action {
+	case "blocked":
+		b.Blocked++
+		t.Blocked++
+	case "detected":
+		b.Detected++
+		t.Detected++
+	}
 }
 
 const (
@@ -166,16 +206,9 @@ func (s *EventStore) bucket(t time.Time) *Bucket {
 }
 
 // Count 는 기록하지 않는 요청(정상 통과 등)을 집계만 한다.
-func (s *EventStore) Count(action string) {
+func (s *EventStore) Count(site, action string) {
 	s.mu.Lock()
-	b := s.bucket(time.Now())
-	b.Total++
-	switch action {
-	case "blocked":
-		b.Blocked++
-	case "detected":
-		b.Detected++
-	}
+	s.bucket(time.Now()).tally(site, action)
 	s.mu.Unlock()
 }
 
@@ -187,13 +220,7 @@ func (s *EventStore) Add(e *Event) {
 	if len(s.events) > ringCap*2 {
 		s.events = slices.Clone(s.events[len(s.events)-ringCap:])
 	}
-	b := s.bucket(e.Time)
-	b.Total++
-	if e.Action == "blocked" {
-		b.Blocked++
-	} else {
-		b.Detected++
-	}
+	s.bucket(e.Time).tally(e.Site, e.Action)
 	if s.f != nil {
 		_, _ = s.f.Write(append(line, '\n'))
 	}
@@ -231,12 +258,15 @@ func (s *EventStore) Unsubscribe(ch chan []byte) {
 }
 
 type EventFilter struct {
-	IP, Category, Action, Q string
-	RuleID                  int
-	Limit                   int
+	Site, IP, Category, Action, Q string
+	RuleID                        int
+	Limit                         int
 }
 
 func (f EventFilter) ok(e *Event) bool {
+	if f.Site != "" && siteKey(e.Site) != f.Site {
+		return false
+	}
 	if f.IP != "" && e.ClientIP != f.IP {
 		return false
 	}
@@ -307,17 +337,25 @@ type Count struct {
 	Blocked int    `json:"blocked"`
 }
 
+type SiteStat struct {
+	Key  string `json:"key"`
+	Name string `json:"name,omitempty"` // 이벤트에 기록된 이름 (삭제된 보호 대상 표시용)
+	SiteTally
+}
+
 type Stats struct {
-	Range      int     `json:"range"`
-	Step       int     `json:"step"`
-	Total      int64   `json:"total"`
-	Detected   int64   `json:"detected"`
-	Blocked    int64   `json:"blocked"`
-	Timeline   []Point `json:"timeline"`
-	Categories []Count `json:"categories"`
-	TopIPs     []Count `json:"top_ips"`
-	TopURIs    []Count `json:"top_uris"`
-	TopRules   []Count `json:"top_rules"`
+	Site       string     `json:"site,omitempty"`
+	Sites      []SiteStat `json:"sites"` // 보호 대상별 요청
+	Range      int        `json:"range"`
+	Step       int        `json:"step"`
+	Total      int64      `json:"total"`
+	Detected   int64      `json:"detected"`
+	Blocked    int64      `json:"blocked"`
+	Timeline   []Point    `json:"timeline"`
+	Categories []Count    `json:"categories"`
+	TopIPs     []Count    `json:"top_ips"`
+	TopURIs    []Count    `json:"top_uris"`
+	TopRules   []Count    `json:"top_rules"`
 }
 
 func topN(m map[string]*Count, n int) []Count {
@@ -337,7 +375,8 @@ func topN(m map[string]*Count, n int) []Count {
 	return out
 }
 
-func (s *EventStore) Stats(minutes int) Stats {
+// Stats 는 대시보드 통계다. site 가 비어 있으면 전체, 아니면 그 보호 대상만 집계한다.
+func (s *EventStore) Stats(minutes int, site string) Stats {
 	step := 1
 	switch {
 	case minutes > 360:
@@ -345,7 +384,8 @@ func (s *EventStore) Stats(minutes int) Stats {
 	case minutes > 60:
 		step = 5
 	}
-	st := Stats{Range: minutes, Step: step, Timeline: []Point{}}
+	st := Stats{Site: site, Range: minutes, Step: step, Timeline: []Point{}, Sites: []SiteStat{}}
+	per := map[string]*SiteTally{}
 	now := time.Now()
 	nowM := now.Unix() / 60
 	startM := nowM - int64(minutes) + 1
@@ -356,10 +396,26 @@ func (s *EventStore) Stats(minutes int) Stats {
 	for m := startM; m <= nowM; m += int64(step) {
 		p := Point{T: m * 60}
 		for k := m; k < m+int64(step); k++ {
-			if b := s.buckets[k]; b != nil {
+			b := s.buckets[k]
+			if b == nil {
+				continue
+			}
+			for id, t := range b.Sites {
+				a := per[id]
+				if a == nil {
+					a = &SiteTally{}
+					per[id] = a
+				}
+				a.Total, a.Detected, a.Blocked = a.Total+t.Total, a.Detected+t.Detected, a.Blocked+t.Blocked
+			}
+			if site == "" {
 				p.Total += b.Total
 				p.Detected += b.Detected
 				p.Blocked += b.Blocked
+			} else if t := b.Sites[site]; t != nil {
+				p.Total += t.Total
+				p.Detected += t.Detected
+				p.Blocked += t.Blocked
 			}
 		}
 		st.Total += p.Total
@@ -370,6 +426,7 @@ func (s *EventStore) Stats(minutes int) Stats {
 
 	since := time.Unix(startM*60, 0)
 	cats, ips, uris, rules := map[string]*Count{}, map[string]*Count{}, map[string]*Count{}, map[string]*Count{}
+	names := map[string]string{}
 	inc := func(m map[string]*Count, key, label string, blocked bool) {
 		c := m[key]
 		if c == nil {
@@ -385,6 +442,12 @@ func (s *EventStore) Stats(minutes int) Stats {
 		e := s.events[i]
 		if e.Time.Before(since) {
 			break
+		}
+		if _, ok := names[siteKey(e.Site)]; !ok && e.SiteName != "" {
+			names[siteKey(e.Site)] = e.SiteName
+		}
+		if site != "" && siteKey(e.Site) != site {
+			continue
 		}
 		bl := e.Action == "blocked"
 		inc(cats, e.Category, "", bl)
@@ -403,6 +466,10 @@ func (s *EventStore) Stats(minutes int) Stats {
 	st.TopIPs = topN(ips, 10)
 	st.TopURIs = topN(uris, 10)
 	st.TopRules = topN(rules, 10)
+	for id, t := range per {
+		st.Sites = append(st.Sites, SiteStat{Key: id, Name: names[id], SiteTally: *t})
+	}
+	slices.SortFunc(st.Sites, func(a, b SiteStat) int { return int(b.Total - a.Total) })
 	return st
 }
 

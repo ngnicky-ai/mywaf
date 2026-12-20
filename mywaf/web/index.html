@@ -47,6 +47,7 @@
     <nav id="nav">
       <a href="#dashboard" data-view="dashboard"><span class="ico">▦</span>대시보드</a>
       <a href="#logs" data-view="logs"><span class="ico">≡</span>실시간 로그<span class="badge hidden" id="newBadge">0</span></a>
+      <a href="#sites" data-view="sites"><span class="ico">⇄</span>보호 대상</a>
       <a href="#rules" data-view="rules"><span class="ico">◇</span>룰 관리</a>
       <a href="#tester" data-view="tester"><span class="ico">▷</span>룰 테스터</a>
       <a href="#policy" data-view="policy"><span class="ico">⚙</span>정책</a>
@@ -75,6 +76,7 @@
         <div class="seg" id="rangeSeg">
           <button data-r="60" class="on">1시간</button><button data-r="360">6시간</button><button data-r="1440">24시간</button>
         </div>
+        <select id="dSite" aria-label="보호 대상"><option value="">전체 보호 대상</option></select>
         <span class="spacer"></span>
         <span class="muted small" id="dashUpdated"></span>
       </div>
@@ -91,6 +93,10 @@
         </div>
         <div id="chartTimeline" class="chart"></div>
       </div>
+      <div class="card flush" id="cardSites">
+        <div class="card-h pad"><h3>보호 대상별 요청</h3><span class="muted small">이름을 누르면 그 대상만 보기</span></div>
+        <table class="tbl" id="tSites"></table>
+      </div>
       <div class="grid2">
         <div class="card"><div class="card-h"><h3>공격 유형</h3><span class="muted small">이벤트 수 (차단)</span></div><div id="chartCats"></div></div>
         <div class="card flush"><div class="card-h pad"><h3>상위 공격 IP</h3></div><table class="tbl" id="tIPs"></table></div>
@@ -104,6 +110,7 @@
     <!-- 실시간 로그 -->
     <section id="v-logs" class="view hidden">
       <div class="toolbar wrap">
+        <select id="fSite" aria-label="보호 대상"><option value="">전체 보호 대상</option></select>
         <select id="fAction" aria-label="판정"><option value="">전체 판정</option><option value="blocked">차단</option><option value="detected">탐지</option></select>
         <select id="fCat" aria-label="유형"><option value="">전체 유형</option></select>
         <input id="fIP" placeholder="IP" aria-label="IP" class="w-ip">
@@ -114,11 +121,29 @@
       </div>
       <div class="card flush">
         <table class="tbl hover" id="tLogs">
-          <thead><tr><th>시간</th><th>판정</th><th>출발 IP</th><th>메서드</th><th>URI</th><th>유형</th><th class="num">점수</th><th class="num">응답</th></tr></thead>
+          <thead><tr><th>시간</th><th>판정</th><th>보호 대상</th><th>출발 IP</th><th>메서드</th><th>URI</th><th>유형</th><th class="num">점수</th><th class="num">응답</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="tbl-foot muted small" id="logCount"></div>
       </div>
+    </section>
+
+    <!-- 보호 대상 -->
+    <section id="v-sites" class="view hidden">
+      <div class="toolbar wrap">
+        <span class="muted small" id="sCount"></span>
+        <span class="spacer"></span>
+        <button id="sNew" class="btn primary">+ 보호 대상 추가</button>
+      </div>
+      <div class="card flush">
+        <table class="tbl" id="tSiteList">
+          <thead><tr><th>사용</th><th>이름</th><th>WAF 접속 주소</th><th></th><th>보호 대상 (실제 서버)</th><th>모드</th><th>상태</th><th class="num">요청 (1시간)</th><th class="num">탐지</th><th class="num">차단</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="muted small help">사용자는 <b>WAF 접속 주소</b>로 들어오고, MyWAF가 검사한 뒤 <b>보호 대상</b>으로 중계합니다. 보호 대상마다 포트가 달라 여러 웹 서버를 동시에 보호할 수 있습니다.
+        모드 — <b>전체 따름</b>: 정책 화면의 모드 · <b>탐지</b> · <b>차단</b> · <b>검사 끔</b>: 이 대상만 따로 정함. 룰·임계값·IP 목록은 모든 대상에 공통입니다.
+        추가·수정·삭제는 저장 즉시 적용됩니다(재시작 불필요). 보호 대상 서버를 WAF 포트로만 접속하게 하려면 서버의 원래 포트를 방화벽으로 막으세요.</p>
     </section>
 
     <!-- 룰 관리 -->
@@ -194,8 +219,7 @@
         </div>
         <div class="card">
           <h3>보호 대상</h3>
-          <label for="pBackend">백엔드 주소</label>
-          <input id="pBackend" class="mono" placeholder="http://127.0.0.1:8080" required>
+          <p class="muted small" style="margin:0">보호할 웹 서버 주소는 <a href="#sites">보호 대상</a> 화면에서 여러 개 등록·수정·삭제합니다. 이 화면의 모드·임계값·IP 목록은 모든 보호 대상에 공통으로 적용됩니다.</p>
         </div>
         <div class="grid3">
           <div class="card"><h3>차단 IP</h3><textarea id="pBlock" rows="6" class="mono" placeholder="한 줄에 하나 (IP 또는 CIDR)"></textarea><p class="muted small">모드와 무관하게 항상 403</p></div>
