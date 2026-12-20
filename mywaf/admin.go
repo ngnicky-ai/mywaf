@@ -579,6 +579,10 @@ func (a *Admin) policyPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	me := clientIP(r)
+	if err := checkNotSelf(in.Backend, a.proxyAddr, a.adminAddr); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
 	old, nw, err := a.waf.pol.Update(func(p *Policy) error {
 		*p = in
 		return nil

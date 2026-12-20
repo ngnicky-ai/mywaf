@@ -81,10 +81,17 @@ type WAF struct {
 	ev    *EventStore
 	rl    *limiter
 	ph    atomic.Pointer[proxyHolder]
+	// loopToken 은 이 프로세스가 백엔드로 보내는 요청에 붙이는 임의 값이다.
+	// 같은 값을 단 요청이 다시 들어오면 백엔드 주소가 MyWAF 자신을 가리키는 것이다.
+	loopToken string
+	loopLog   atomic.Int64 // 마지막 루프 경고 시각 (로그 폭주 방지)
 }
 
+// loopHeader 는 프록시 루프 감지용 헤더 이름이다.
+const loopHeader = "X-MyWAF-Loop"
+
 func NewWAF(rules *RuleStore, pol *PolicyStore, ev *EventStore) *WAF {
-	return &WAF{rules: rules, pol: pol, ev: ev, rl: newLimiter()}
+	return &WAF{rules: rules, pol: pol, ev: ev, rl: newLimiter(), loopToken: randHex(16)}
 }
 
 // proxy 는 정책의 백엔드 주소로 가는 리버스 프록시를 돌려준다.
@@ -100,6 +107,7 @@ func (w *WAF) proxy() *httputil.ReverseProxy {
 			pr.SetURL(u)
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
+			pr.Out.Header.Set(loopHeader, w.loopToken)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, err error) {
 			log.Printf("백엔드 오류: %v", err)
@@ -147,6 +155,15 @@ func (s *statusWriter) Flush() {
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 func (w *WAF) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	// 0) 프록시 루프: 내가 보낸 요청이 되돌아왔다 → 중계하지 않고 끊는다 (이벤트도 남기지 않음)
+	if r.Header.Get(loopHeader) == w.loopToken {
+		now := time.Now().Unix()
+		if last := w.loopLog.Load(); now-last >= 10 && w.loopLog.CompareAndSwap(last, now) {
+			log.Printf("프록시 루프 감지: 백엔드 %s 가 MyWAF 자신을 가리킵니다 — 정책의 보호 대상 주소를 확인하세요", w.pol.Get().Backend)
+		}
+		http.Error(rw, "508 Loop Detected - 보호 대상 주소가 MyWAF 자신을 가리킵니다. 관리 콘솔 정책에서 보호 대상 서버 주소를 확인하세요.", http.StatusLoopDetected)
+		return
+	}
 	p := w.pol.Get()
 	ip := clientIP(r)
 

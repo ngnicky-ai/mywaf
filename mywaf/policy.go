@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type RateLimit struct {
@@ -171,4 +173,47 @@ func (s *PolicyStore) Update(fn func(p *Policy) error) (old, updated *Policy, er
 	}
 	s.cur.Store(&cp)
 	return old, &cp, nil
+}
+
+// checkNotSelf 는 백엔드 주소가 MyWAF 자신의 프록시·콘솔 포트를 가리키는지 검사한다.
+// 그렇게 저장하면 요청이 자기 자신에게 무한히 되돌아가며(프록시 루프) 연결과 이벤트가 폭주한다.
+// 호스트 이름은 2초 안에 풀리는 경우만 검사하고, 못 잡은 경우는 실행 중 루프 감지(waf.go)가 막는다.
+func checkNotSelf(backend string, selfAddrs ...string) error {
+	u, err := url.Parse(backend)
+	if err != nil || u.Host == "" {
+		return nil // 형식 오류는 Validate 가 알려 준다
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	var selfPort string
+	for _, a := range selfAddrs {
+		if _, p, err := net.SplitHostPort(a); err == nil && p == port {
+			selfPort = a
+		}
+	}
+	if selfPort == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, u.Hostname())
+	if err != nil {
+		return nil
+	}
+	local := map[string]bool{}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				local[n.IP.String()] = true
+			}
+		}
+	}
+	for _, ip := range ips {
+		if ip.IP.IsLoopback() || ip.IP.IsUnspecified() || local[ip.IP.String()] {
+			return fmt.Errorf("보호 대상 %s 는 MyWAF 자신(%s)입니다. 요청이 자기 자신에게 무한히 되돌아가므로 실제 웹 서버 주소(예: http://127.0.0.1:8080)를 입력하세요", backend, selfPort)
+		}
+	}
+	return nil
 }
