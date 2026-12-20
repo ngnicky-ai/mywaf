@@ -1,0 +1,30 @@
+[Unit]
+Description=MyWAF - 학습용 웹 방화벽 (프록시 :8090, 관리 콘솔 :9090)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mywaf
+Group=mywaf
+ExecStart=/usr/local/bin/mywaf -listen :8090 -admin :9090 -data /var/lib/mywaf
+Restart=on-failure
+RestartSec=2
+# --- 보안 강화 ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mywaf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

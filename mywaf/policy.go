@@ -1,0 +1,174 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type RateLimit struct {
+	Enabled  bool `json:"enabled"`
+	Requests int  `json:"requests"`
+	Window   int  `json:"window_sec"`
+}
+
+// Policy 는 WAF 전체 동작 정책이다.
+type Policy struct {
+	Mode       string    `json:"mode"`       // off | detect | block
+	Threshold  int       `json:"threshold"`  // 차단 임계 점수
+	Backend    string    `json:"backend"`    // 보호 대상 웹 서버
+	BodyLimit  int64     `json:"body_limit"` // 검사할 최대 본문 크기(byte)
+	RateLimit  RateLimit `json:"rate_limit"`
+	AllowIPs   []string  `json:"allow_ips"`   // 검사 제외(신뢰) IP
+	BlockIPs   []string  `json:"block_ips"`   // 무조건 차단 IP
+	AdminAllow []string  `json:"admin_allow"` // 관리 콘솔 접속 허용 IP
+
+	allowNets []*net.IPNet
+	blockNets []*net.IPNet
+	adminNets []*net.IPNet
+}
+
+func defaultPolicy() *Policy {
+	return &Policy{
+		Mode:       "detect",
+		Threshold:  5,
+		Backend:    "http://127.0.0.1:8080",
+		BodyLimit:  1 << 20,
+		RateLimit:  RateLimit{Enabled: false, Requests: 100, Window: 10},
+		AllowIPs:   []string{},
+		BlockIPs:   []string{},
+		AdminAllow: []string{"127.0.0.1", "192.168.16.1"}, // 서버 자신 + 분석가 PC
+	}
+}
+
+func parseNets(list []string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "/") {
+			if strings.Contains(s, ":") {
+				s += "/128"
+			} else {
+				s += "/32"
+			}
+		}
+		_, n, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, fmt.Errorf("잘못된 IP/CIDR: %s", s)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func ipIn(nets []*net.IPNet, ip string) bool {
+	p := net.ParseIP(ip)
+	if p == nil {
+		return false
+	}
+	for _, n := range nets {
+		if n.Contains(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanList(l []string) []string {
+	out := []string{}
+	for _, s := range l {
+		if s = strings.TrimSpace(s); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Validate 는 값을 검사하고 내부 네트워크 목록을 계산한다.
+func (p *Policy) Validate() error {
+	switch p.Mode {
+	case "off", "detect", "block":
+	default:
+		return errors.New("mode 는 off / detect / block 중 하나여야 합니다")
+	}
+	if p.Threshold < 1 || p.Threshold > 1000 {
+		return errors.New("임계 점수는 1~1000 사이여야 합니다")
+	}
+	u, err := url.Parse(p.Backend)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("백엔드 주소는 http(s)://호스트:포트 형식이어야 합니다")
+	}
+	if p.BodyLimit < 1024 || p.BodyLimit > 100<<20 {
+		return errors.New("본문 검사 한도는 1KB~100MB 사이여야 합니다")
+	}
+	if p.RateLimit.Requests < 1 || p.RateLimit.Window < 1 {
+		return errors.New("요청 수 제한 값은 1 이상이어야 합니다")
+	}
+	p.AllowIPs, p.BlockIPs, p.AdminAllow = cleanList(p.AllowIPs), cleanList(p.BlockIPs), cleanList(p.AdminAllow)
+	if p.allowNets, err = parseNets(p.AllowIPs); err != nil {
+		return err
+	}
+	if p.blockNets, err = parseNets(p.BlockIPs); err != nil {
+		return err
+	}
+	if p.adminNets, err = parseNets(p.AdminAllow); err != nil {
+		return err
+	}
+	if len(p.adminNets) == 0 {
+		return errors.New("관리 콘솔 허용 IP 가 비어 있으면 아무도 접속할 수 없습니다")
+	}
+	return nil
+}
+
+// PolicyStore 는 정책을 파일에 저장하고, 요청 처리 중에는 잠금 없이 읽게 한다.
+type PolicyStore struct {
+	mu   sync.Mutex
+	path string
+	cur  atomic.Pointer[Policy]
+}
+
+func NewPolicyStore(path string) (*PolicyStore, error) {
+	s := &PolicyStore{path: path}
+	p := defaultPolicy()
+	if err := readJSON(path, p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("policy.json 읽기 실패: %w", err)
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	s.cur.Store(p)
+	return s, writeJSON(path, p)
+}
+
+func (s *PolicyStore) Get() *Policy { return s.cur.Load() }
+
+// Update 는 현재 정책의 복사본을 fn 으로 수정한 뒤 검증·저장·교체한다.
+func (s *PolicyStore) Update(fn func(p *Policy) error) (old, updated *Policy, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old = s.cur.Load()
+	cp := *old
+	cp.AllowIPs = slices.Clone(old.AllowIPs)
+	cp.BlockIPs = slices.Clone(old.BlockIPs)
+	cp.AdminAllow = slices.Clone(old.AdminAllow)
+	if err = fn(&cp); err != nil {
+		return
+	}
+	if err = cp.Validate(); err != nil {
+		return
+	}
+	if err = writeJSON(s.path, &cp); err != nil {
+		return
+	}
+	s.cur.Store(&cp)
+	return old, &cp, nil
+}
