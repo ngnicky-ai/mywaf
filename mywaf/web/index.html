@@ -6,8 +6,15 @@
 <title>MyWAF 관리 콘솔</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect x=%272%27 y=%272%27 width=%2712%27 height=%2712%27 rx=%273%27 fill=%27%233fb8c9%27/%3E%3C/svg%3E">
 <link rel="stylesheet" href="app.css">
+<script src="i18n.js"></script>
 </head>
 <body>
+
+<!-- 로그인 전 화면의 테마·언어 전환 -->
+<div class="auth-tools" id="authTools">
+  <button type="button" class="btn ghost sm icon" data-toggle-theme></button>
+  <button type="button" class="btn ghost sm" data-toggle-lang></button>
+</div>
 
 <!-- 로그인 -->
 <div id="login" class="screen hidden">
@@ -64,8 +71,10 @@
       <h1 id="viewTitle">대시보드</h1>
       <div id="ticker" class="ticker"></div>
       <div class="top-right">
-        <button id="modePill" class="pill" title="정책 화면으로 이동">모드</button>
+        <button id="modePill" class="pill" title="정책 화면으로 이동"></button>
         <span class="muted" id="userTxt"></span>
+        <button type="button" class="btn ghost sm icon" data-toggle-theme></button>
+        <button type="button" class="btn ghost sm" data-toggle-lang></button>
         <button id="logoutBtn" class="btn ghost sm">로그아웃</button>
       </div>
     </header>
@@ -121,7 +130,7 @@
       </div>
       <div class="card flush">
         <table class="tbl hover" id="tLogs">
-          <thead><tr><th>시간</th><th>판정</th><th>보호 대상</th><th>출발 IP</th><th>메서드</th><th>URI</th><th>유형</th><th class="num">점수</th><th class="num">응답</th></tr></thead>
+          <thead><tr><th>시간</th><th>판정</th><th data-i18n="보호 대상@one">보호 대상</th><th>출발 IP</th><th>메서드</th><th>URI</th><th>유형</th><th class="num">점수</th><th class="num">응답</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="tbl-foot muted small" id="logCount"></div>
@@ -141,7 +150,7 @@
           <tbody></tbody>
         </table>
       </div>
-      <p class="muted small help">사용자는 <b>WAF 접속 주소</b>로 들어오고, MyWAF가 검사한 뒤 <b>보호 대상</b>으로 중계합니다. 보호 대상마다 포트가 달라 여러 웹 서버를 동시에 보호할 수 있습니다.
+      <p class="muted small help" data-i18n-html="sitesHelp">사용자는 <b>WAF 접속 주소</b>로 들어오고, MyWAF가 검사한 뒤 <b>보호 대상</b>으로 중계합니다. 보호 대상마다 포트가 달라 여러 웹 서버를 동시에 보호할 수 있습니다.
         모드 — <b>전체 따름</b>: 정책 화면의 모드 · <b>탐지</b> · <b>차단</b> · <b>검사 끔</b>: 이 대상만 따로 정함. 룰·임계값·IP 목록은 모든 대상에 공통입니다.
         추가·수정·삭제는 저장 즉시 적용됩니다(재시작 불필요). 보호 대상 서버를 WAF 포트로만 접속하게 하려면 서버의 원래 포트를 방화벽으로 막으세요.</p>
     </section>
@@ -161,7 +170,7 @@
           <tbody></tbody>
         </table>
       </div>
-      <p class="muted small help">룰 모드 — <b>전체 따름</b>: 정책 모드를 따름 · <b>탐지만</b>: 기록만 하고 차단 점수에서 제외 · <b>즉시 차단</b>: 걸리면 임계값과 무관하게 차단 · <b>끔</b>: 검사 안 함. 변경은 저장 즉시 적용됩니다(재시작 불필요).</p>
+      <p class="muted small help" data-i18n-html="rulesHelp">룰 모드 — <b>전체 따름</b>: 정책 모드를 따름 · <b>탐지만</b>: 기록만 하고 차단 점수에서 제외 · <b>즉시 차단</b>: 걸리면 임계값과 무관하게 차단 · <b>끔</b>: 검사 안 함. 변경은 저장 즉시 적용됩니다(재시작 불필요).</p>
     </section>
 
     <!-- 룰 테스터 -->
@@ -182,7 +191,7 @@
         </div>
         <div class="card">
           <div class="card-h"><h3>검사 결과</h3></div>
-          <div id="tResult" class="empty">왼쪽에 요청을 입력하고 <b>검사 실행</b>을 누르세요.<br>예시 버튼으로 공격 요청을 바로 채울 수 있습니다.</div>
+          <div id="tResult" class="empty"></div>
         </div>
       </div>
     </section>
@@ -192,9 +201,9 @@
       <div class="card">
         <div class="card-h"><h3>동작 모드</h3><span class="muted small">누르면 즉시 적용</span></div>
         <div class="modes" id="pModes">
-          <button data-mode="off"><b>끔</b><span>검사하지 않고 그대로 통과 (IP 목록만 적용)</span></button>
-          <button data-mode="detect"><b>탐지</b><span>공격을 기록만 하고 통과 — 도입 초기·오탐 관찰용</span></button>
-          <button data-mode="block"><b>차단</b><span>점수가 임계값 이상이면 403으로 차단</span></button>
+          <button data-mode="off"><b data-i18n="끔@mode">끔</b><span>검사하지 않고 그대로 통과 (IP 목록만 적용)</span></button>
+          <button data-mode="detect"><b data-i18n="탐지@mode">탐지</b><span>공격을 기록만 하고 통과 — 도입 초기·오탐 관찰용</span></button>
+          <button data-mode="block"><b data-i18n="차단@mode">차단</b><span>점수가 임계값 이상이면 403으로 차단</span></button>
         </div>
       </div>
       <form id="policyForm">
@@ -219,7 +228,7 @@
         </div>
         <div class="card">
           <h3>보호 대상</h3>
-          <p class="muted small" style="margin:0">보호할 웹 서버 주소는 <a href="#sites">보호 대상</a> 화면에서 여러 개 등록·수정·삭제합니다. 이 화면의 모드·임계값·IP 목록은 모든 보호 대상에 공통으로 적용됩니다.</p>
+          <p class="muted small" style="margin:0" data-i18n-html="policyTargets">보호할 웹 서버 주소는 <a href="#sites">보호 대상</a> 화면에서 여러 개 등록·수정·삭제합니다. 이 화면의 모드·임계값·IP 목록은 모든 보호 대상에 공통으로 적용됩니다.</p>
         </div>
         <div class="grid3">
           <div class="card"><h3>차단 IP</h3><textarea id="pBlock" rows="6" class="mono" placeholder="한 줄에 하나 (IP 또는 CIDR)"></textarea><p class="muted small">모드와 무관하게 항상 403</p></div>

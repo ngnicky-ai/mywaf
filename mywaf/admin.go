@@ -197,7 +197,9 @@ func (a *Admin) logAudit(r *http.Request, action, detail string) {
 
 // ---------- 공통 보안 처리 ----------
 
-func (a *Admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (a *Admin) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	// 콘솔이 고른 언어(X-MyWAF-Lang: en)를 응답 쪽에 실어 fail() 이 그 언어로 오류를 쓰게 한다
+	w := &langRW{ResponseWriter: rw, en: r.Header.Get("X-MyWAF-Lang") == "en"}
 	h := w.Header()
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -206,13 +208,13 @@ func (a *Admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// ① 관리 콘솔은 허용된 IP 에서만
 	if !ipIn(a.waf.pol.Get().adminNets, clientIP(r)) {
-		http.Error(w, "403 Forbidden - 관리 콘솔 접근이 허용되지 않은 IP 입니다", http.StatusForbidden)
+		http.Error(w, "403 Forbidden - 관리 콘솔 접근이 허용되지 않은 IP 입니다 / This IP is not allowed to access the admin console", http.StatusForbidden)
 		return
 	}
 	// ② 상태를 바꾸는 요청은 사용자 정의 헤더 필수 (CSRF 방어: 다른 사이트의 폼·이미지 태그는 이 헤더를 붙일 수 없다)
 	if strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet && r.Method != http.MethodHead &&
 		r.Header.Get("X-MyWAF") != "1" {
-		fail(w, http.StatusForbidden, "CSRF 보호: X-MyWAF 헤더가 필요합니다")
+		fail(w, http.StatusForbidden, lerr("CSRF 보호: X-MyWAF 헤더가 필요합니다", "CSRF protection: the X-MyWAF header is required"))
 		return
 	}
 	a.mux.ServeHTTP(w, r)
@@ -230,7 +232,7 @@ func (a *Admin) auth(allowMustChange bool, h http.HandlerFunc) http.HandlerFunc 
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(sessionCookie)
 		if err != nil {
-			fail(w, http.StatusUnauthorized, "로그인이 필요합니다")
+			fail(w, http.StatusUnauthorized, lerr("로그인이 필요합니다", "Login required"))
 			return
 		}
 		a.mu.Lock()
@@ -242,7 +244,7 @@ func (a *Admin) auth(allowMustChange bool, h http.HandlerFunc) http.HandlerFunc 
 		}
 		a.mu.Unlock()
 		if u == nil {
-			fail(w, http.StatusUnauthorized, "세션이 만료되었습니다. 다시 로그인하세요")
+			fail(w, http.StatusUnauthorized, lerr("세션이 만료되었습니다. 다시 로그인하세요", "Your session has expired. Please log in again"))
 			return
 		}
 		if u.MustChange && !allowMustChange {
@@ -260,14 +262,15 @@ func respond(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func fail(w http.ResponseWriter, code int, msg string) {
-	respond(w, code, map[string]string{"error": msg})
+// fail 은 오류 응답을 쓴다. m 은 문자열이나 error — LError 면 요청 언어에 맞는 메시지를 고른다.
+func fail(w http.ResponseWriter, code int, m any) {
+	respond(w, code, map[string]string{"error": localize(w, m)})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
-		fail(w, http.StatusBadRequest, "요청 형식 오류: "+err.Error())
+		fail(w, http.StatusBadRequest, lerr("요청 형식 오류: %v", "Invalid request: %v", err))
 		return false
 	}
 	return true
@@ -289,7 +292,7 @@ func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
 	f := a.fails[ip]
 	if f != nil && f.n >= 5 && time.Now().Before(f.until) {
 		a.mu.Unlock()
-		fail(w, http.StatusTooManyRequests, "로그인 실패가 5회를 넘었습니다. 5분 뒤에 다시 시도하세요")
+		fail(w, http.StatusTooManyRequests, lerr("로그인 실패가 5회를 넘었습니다. 5분 뒤에 다시 시도하세요", "Too many failed logins (5). Try again in 5 minutes"))
 		return
 	}
 	u := a.users[in.Username]
@@ -302,7 +305,7 @@ func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
 		f.until = time.Now().Add(5 * time.Minute)
 		a.mu.Unlock()
 		a.logAudit(r, "login.fail", "사용자 "+truncate(in.Username, 40))
-		fail(w, http.StatusUnauthorized, "아이디 또는 비밀번호가 올바르지 않습니다")
+		fail(w, http.StatusUnauthorized, lerr("아이디 또는 비밀번호가 올바르지 않습니다", "Incorrect username or password"))
 		return
 	}
 	delete(a.fails, ip)
@@ -348,15 +351,15 @@ func (a *Admin) password(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case !u.check(in.Current):
 		a.mu.Unlock()
-		fail(w, http.StatusBadRequest, "현재 비밀번호가 올바르지 않습니다")
+		fail(w, http.StatusBadRequest, lerr("현재 비밀번호가 올바르지 않습니다", "Current password is incorrect"))
 		return
 	case len(in.New) < 8:
 		a.mu.Unlock()
-		fail(w, http.StatusBadRequest, "새 비밀번호는 8자 이상이어야 합니다")
+		fail(w, http.StatusBadRequest, lerr("새 비밀번호는 8자 이상이어야 합니다", "The new password must be at least 8 characters"))
 		return
 	case in.New == in.Current:
 		a.mu.Unlock()
-		fail(w, http.StatusBadRequest, "새 비밀번호가 현재 비밀번호와 같습니다")
+		fail(w, http.StatusBadRequest, lerr("새 비밀번호가 현재 비밀번호와 같습니다", "The new password is the same as the current one"))
 		return
 	}
 	nu := newUser(u.Username, in.New, false)
@@ -364,7 +367,7 @@ func (a *Admin) password(w http.ResponseWriter, r *http.Request) {
 	err := a.saveUsers()
 	a.mu.Unlock()
 	if err != nil {
-		fail(w, 500, err.Error())
+		fail(w, 500, err)
 		return
 	}
 	a.logAudit(r, "password.change", "비밀번호 변경")
@@ -414,7 +417,7 @@ func (a *Admin) events(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) event(w http.ResponseWriter, r *http.Request) {
 	e := a.waf.ev.Get(r.PathValue("id"))
 	if e == nil {
-		fail(w, 404, "이벤트를 찾을 수 없습니다 (메모리에 최근 20,000건만 보관)")
+		fail(w, 404, lerr("이벤트를 찾을 수 없습니다 (메모리에 최근 20,000건만 보관)", "Event not found (only the latest 20,000 are kept in memory)"))
 		return
 	}
 	respond(w, 200, e)
@@ -424,7 +427,7 @@ func (a *Admin) event(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) stream(w http.ResponseWriter, r *http.Request) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
-		fail(w, 500, "스트리밍을 지원하지 않습니다")
+		fail(w, 500, lerr("스트리밍을 지원하지 않습니다", "Streaming is not supported"))
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -465,7 +468,7 @@ func (a *Admin) ruleCreate(w http.ResponseWriter, r *http.Request) {
 		ru.ID = a.waf.rules.NextCustomID()
 	}
 	if err := a.waf.rules.Upsert(&ru, true); err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	a.logAudit(r, "rule.create", fmt.Sprintf("%d %s (%s, %s)", ru.ID, ru.Name, ru.Mode, onOff(ru.Enabled)))
@@ -483,7 +486,7 @@ func (a *Admin) ruleUpdate(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.PathValue("id"))
 	old := a.waf.rules.Get(id)
 	if old == nil {
-		fail(w, 404, "룰을 찾을 수 없습니다")
+		fail(w, 404, lerr("룰을 찾을 수 없습니다", "Rule not found"))
 		return
 	}
 	var ru Rule
@@ -492,7 +495,7 @@ func (a *Admin) ruleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	ru.ID = id
 	if err := a.waf.rules.Upsert(&ru, false); err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	var ch []string
@@ -519,7 +522,7 @@ func (a *Admin) ruleDelete(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.PathValue("id"))
 	old := a.waf.rules.Get(id)
 	if err := a.waf.rules.Delete(id); err != nil {
-		fail(w, 404, err.Error())
+		fail(w, 404, err)
 		return
 	}
 	a.logAudit(r, "rule.delete", fmt.Sprintf("%d %s", id, old.Name))
@@ -545,7 +548,7 @@ func (a *Admin) ruleTest(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := http.NewRequest(in.Method, "http://tester"+in.URI, strings.NewReader(in.Body))
 	if err != nil {
-		fail(w, 400, "요청을 만들 수 없습니다: "+err.Error())
+		fail(w, 400, lerr("요청을 만들 수 없습니다: %v", "Cannot build the request: %v", err))
 		return
 	}
 	req.RequestURI = in.URI
@@ -591,10 +594,10 @@ func (a *Admin) policyPut(w http.ResponseWriter, r *http.Request) {
 	if err == nil && !ipIn(nw.adminNets, me) {
 		// 자기 자신을 잠그는 실수 방지: 되돌린다
 		_, _, _ = a.waf.pol.Update(func(p *Policy) error { *p = *old; return nil })
-		err = fmt.Errorf("현재 접속 IP(%s)가 관리 콘솔 허용 목록에 없어 저장하면 접속이 끊깁니다", me)
+		err = lerr("현재 접속 IP(%s)가 관리 콘솔 허용 목록에 없어 저장하면 접속이 끊깁니다", "Your current IP (%s) is not in the console allow list; saving would lock you out", me)
 	}
 	if err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	var ch []string
@@ -630,11 +633,11 @@ func (a *Admin) ipblock(w http.ResponseWriter, r *http.Request) {
 	}
 	in.IP = strings.TrimSpace(in.IP)
 	if _, err := parseNets([]string{in.IP}); err != nil || in.IP == "" {
-		fail(w, 400, "올바른 IP 또는 CIDR 을 입력하세요")
+		fail(w, 400, lerr("올바른 IP 또는 CIDR 을 입력하세요", "Enter a valid IP address or CIDR"))
 		return
 	}
 	if ipIn(a.waf.pol.Get().adminNets, in.IP) && in.Action == "add" && in.IP == clientIP(r) {
-		fail(w, 400, "현재 접속 중인 자신의 IP 는 차단할 수 없습니다")
+		fail(w, 400, lerr("현재 접속 중인 자신의 IP 는 차단할 수 없습니다", "You cannot block the IP you are connected from"))
 		return
 	}
 	_, nw, err := a.waf.pol.Update(func(p *Policy) error {
@@ -646,12 +649,12 @@ func (a *Admin) ipblock(w http.ResponseWriter, r *http.Request) {
 		case "remove":
 			p.BlockIPs = slices.DeleteFunc(p.BlockIPs, func(s string) bool { return s == in.IP })
 		default:
-			return errors.New("action 은 add 또는 remove")
+			return lerr("action 은 add 또는 remove", "action must be add or remove")
 		}
 		return nil
 	})
 	if err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	a.logAudit(r, "ip."+in.Action, in.IP)
@@ -700,7 +703,7 @@ func (a *Admin) siteCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	s, err := a.sites.Create(in)
 	if err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	a.logAudit(r, "site.create", siteDesc(s))
@@ -714,7 +717,7 @@ func (a *Admin) siteUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	old, s, err := a.sites.Update(r.PathValue("id"), in)
 	if err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	a.logAudit(r, "site.update", siteDesc(old)+" ⇒ "+siteDesc(s))
@@ -724,7 +727,7 @@ func (a *Admin) siteUpdate(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) siteDelete(w http.ResponseWriter, r *http.Request) {
 	s, err := a.sites.Delete(r.PathValue("id"))
 	if err != nil {
-		fail(w, 400, err.Error())
+		fail(w, 400, err)
 		return
 	}
 	a.logAudit(r, "site.delete", siteDesc(s))

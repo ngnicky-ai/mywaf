@@ -64,7 +64,7 @@ func parseNets(list []string) ([]*net.IPNet, error) {
 		}
 		_, n, err := net.ParseCIDR(s)
 		if err != nil {
-			return nil, fmt.Errorf("잘못된 IP/CIDR: %s", s)
+			return nil, lerr("잘못된 IP/CIDR: %s", "Invalid IP/CIDR: %s", s)
 		}
 		out = append(out, n)
 	}
@@ -99,16 +99,16 @@ func (p *Policy) Validate() error {
 	switch p.Mode {
 	case "off", "detect", "block":
 	default:
-		return errors.New("mode 는 off / detect / block 중 하나여야 합니다")
+		return lerr("mode 는 off / detect / block 중 하나여야 합니다", "mode must be one of off / detect / block")
 	}
 	if p.Threshold < 1 || p.Threshold > 1000 {
-		return errors.New("임계 점수는 1~1000 사이여야 합니다")
+		return lerr("임계 점수는 1~1000 사이여야 합니다", "Threshold must be between 1 and 1000")
 	}
 	if p.BodyLimit < 1024 || p.BodyLimit > 100<<20 {
-		return errors.New("본문 검사 한도는 1KB~100MB 사이여야 합니다")
+		return lerr("본문 검사 한도는 1KB~100MB 사이여야 합니다", "Body inspection limit must be between 1 KB and 100 MB")
 	}
 	if p.RateLimit.Requests < 1 || p.RateLimit.Window < 1 {
-		return errors.New("요청 수 제한 값은 1 이상이어야 합니다")
+		return lerr("요청 수 제한 값은 1 이상이어야 합니다", "Rate limit values must be 1 or more")
 	}
 	p.AllowIPs, p.BlockIPs, p.AdminAllow = cleanList(p.AllowIPs), cleanList(p.BlockIPs), cleanList(p.AdminAllow)
 	var err error
@@ -122,7 +122,7 @@ func (p *Policy) Validate() error {
 		return err
 	}
 	if len(p.adminNets) == 0 {
-		return errors.New("관리 콘솔 허용 IP 가 비어 있으면 아무도 접속할 수 없습니다")
+		return lerr("관리 콘솔 허용 IP 가 비어 있으면 아무도 접속할 수 없습니다", "If the console allow list is empty, nobody can connect")
 	}
 	return nil
 }
@@ -208,7 +208,7 @@ func checkNotSelf(backend string, selfAddrs ...string) error {
 	}
 	for _, ip := range ips {
 		if ip.IP.IsLoopback() || ip.IP.IsUnspecified() || local[ip.IP.String()] {
-			return fmt.Errorf("보호 대상 %s 는 MyWAF 자신(%s)입니다. 요청이 자기 자신에게 무한히 되돌아가므로 실제 웹 서버 주소(예: http://127.0.0.1:8080)를 입력하세요", backend, selfPort)
+			return lerr("보호 대상 %s 는 MyWAF 자신(%s)입니다. 요청이 자기 자신에게 무한히 되돌아가므로 실제 웹 서버 주소(예: http://127.0.0.1:8080)를 입력하세요", "Target %s is MyWAF itself (%s). Requests would loop back forever; enter the real web server address (e.g. http://127.0.0.1:8080)", backend, selfPort)
 		}
 	}
 	return nil

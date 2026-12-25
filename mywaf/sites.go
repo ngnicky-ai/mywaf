@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -89,23 +88,23 @@ func portAddr(p int) string { return ":" + strconv.Itoa(p) }
 func (m *SiteManager) validate(s *Site) error {
 	s.Name, s.Backend, s.Note = strings.TrimSpace(s.Name), strings.TrimSpace(s.Backend), strings.TrimSpace(s.Note)
 	if s.Name == "" || utf8.RuneCountInString(s.Name) > 40 {
-		return errors.New("이름은 1~40자로 입력하세요")
+		return lerr("이름은 1~40자로 입력하세요", "Name must be 1–40 characters")
 	}
 	if utf8.RuneCountInString(s.Note) > 200 {
-		return errors.New("메모는 200자 이하로 입력하세요")
+		return lerr("메모는 200자 이하로 입력하세요", "Note must be 200 characters or fewer")
 	}
 	if s.Mode == "" {
 		s.Mode = "inherit"
 	}
 	if !slices.Contains(validSiteModes, s.Mode) {
-		return errors.New("모드는 inherit / off / detect / block 중 하나여야 합니다")
+		return lerr("모드는 inherit / off / detect / block 중 하나여야 합니다", "Mode must be one of inherit / off / detect / block")
 	}
 	// 1024 미만 포트는 root 권한이 필요하다 — 서비스는 권한 없는 전용 계정으로 실행된다.
 	if s.Port < 1024 || s.Port > 65535 {
-		return errors.New("WAF 포트는 1024~65535 사이여야 합니다 (1024 미만은 관리자 권한이 필요)")
+		return lerr("WAF 포트는 1024~65535 사이여야 합니다 (1024 미만은 관리자 권한이 필요)", "WAF port must be between 1024 and 65535 (ports below 1024 need root)")
 	}
 	if _, p, err := net.SplitHostPort(m.adminAddr); err == nil && p == strconv.Itoa(s.Port) {
-		return fmt.Errorf("포트 %d 는 관리 콘솔이 쓰고 있습니다", s.Port)
+		return lerr("포트 %d 는 관리 콘솔이 쓰고 있습니다", "Port %d is used by the admin console", s.Port)
 	}
 	self := []string{m.adminAddr, portAddr(s.Port)}
 	for _, o := range m.sites {
@@ -113,13 +112,13 @@ func (m *SiteManager) validate(s *Site) error {
 			continue
 		}
 		if o.Port == s.Port {
-			return fmt.Errorf("포트 %d 는 보호 대상 \"%s\" 가 쓰고 있습니다", s.Port, o.Name)
+			return lerr("포트 %d 는 보호 대상 \"%s\" 가 쓰고 있습니다", "Port %d is already used by target \"%s\"", s.Port, o.Name)
 		}
 		self = append(self, portAddr(o.Port))
 	}
 	u, err := url.Parse(s.Backend)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return errors.New("보호 대상 주소는 http(s)://호스트:포트 형식이어야 합니다")
+		return lerr("보호 대상 주소는 http(s)://호스트:포트 형식이어야 합니다", "Target address must look like http(s)://host:port")
 	}
 	return checkNotSelf(s.Backend, self...)
 }
@@ -128,7 +127,7 @@ func (m *SiteManager) validate(s *Site) error {
 func (m *SiteManager) start(s *Site) error {
 	ln, err := net.Listen("tcp", portAddr(s.Port))
 	if err != nil {
-		return fmt.Errorf("포트 %d 를 열 수 없습니다 (다른 프로그램이 쓰고 있는지 확인): %v", s.Port, err)
+		return lerr("포트 %d 를 열 수 없습니다 (다른 프로그램이 쓰고 있는지 확인): %v", "Cannot open port %d (check whether another program uses it): %v", s.Port, err)
 	}
 	sr := &siteRun{port: s.Port}
 	c := *s
@@ -210,7 +209,7 @@ func (m *SiteManager) Create(in Site) (*Site, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.sites) >= 50 {
-		return nil, errors.New("보호 대상은 50개까지 등록할 수 있습니다")
+		return nil, lerr("보호 대상은 50개까지 등록할 수 있습니다", "You can register up to 50 targets")
 	}
 	s := in
 	s.ID = "s" + randHex(4)
@@ -238,7 +237,7 @@ func (m *SiteManager) Update(id string, in Site) (old, updated *Site, err error)
 	defer m.mu.Unlock()
 	i := m.find(id)
 	if i < 0 {
-		return nil, nil, errors.New("보호 대상을 찾을 수 없습니다")
+		return nil, nil, lerr("보호 대상을 찾을 수 없습니다", "Target not found")
 	}
 	prev := *m.sites[i]
 	s := in
@@ -276,7 +275,7 @@ func (m *SiteManager) Delete(id string) (*Site, error) {
 	defer m.mu.Unlock()
 	i := m.find(id)
 	if i < 0 {
-		return nil, errors.New("보호 대상을 찾을 수 없습니다")
+		return nil, lerr("보호 대상을 찾을 수 없습니다", "Target not found")
 	}
 	s := m.sites[i]
 	m.stop(id)

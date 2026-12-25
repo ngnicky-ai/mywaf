@@ -106,7 +106,7 @@ func (w *WAF) proxy(backend string) *httputil.ReverseProxy {
 		},
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, err error) {
 			log.Printf("백엔드 오류: %v", err)
-			http.Error(rw, "502 Bad Gateway - 보호 대상 서버에 연결할 수 없습니다", http.StatusBadGateway)
+			http.Error(rw, "502 Bad Gateway - 보호 대상 서버에 연결할 수 없습니다 / Cannot connect to the protected server", http.StatusBadGateway)
 		},
 	}
 	v, _ := w.proxies.LoadOrStore(backend, rp)
@@ -158,7 +158,7 @@ func (w *WAF) Serve(rw http.ResponseWriter, r *http.Request, site *Site) {
 		if last := w.loopLog.Load(); now-last >= 10 && w.loopLog.CompareAndSwap(last, now) {
 			log.Printf("프록시 루프 감지: 보호 대상 \"%s\" 의 주소 %s 가 MyWAF 자신을 가리킵니다", site.Name, site.Backend)
 		}
-		http.Error(rw, "508 Loop Detected - 보호 대상 주소가 MyWAF 자신을 가리킵니다. 관리 콘솔의 보호 대상 화면에서 주소를 확인하세요.", http.StatusLoopDetected)
+		http.Error(rw, "508 Loop Detected - 보호 대상 주소가 MyWAF 자신을 가리킵니다. 관리 콘솔의 보호 대상 화면에서 주소를 확인하세요. / The target address points back to MyWAF itself. Check it on the Targets page of the admin console.", http.StatusLoopDetected)
 		return
 	}
 	p := w.pol.Get()
@@ -266,13 +266,15 @@ func (w *WAF) Serve(rw http.ResponseWriter, r *http.Request, site *Site) {
 	}
 }
 
-const blockHTML = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>%d 요청 차단</title>
+// blockHTML 은 보호 대상 사이트의 방문자가 보는 페이지다. 방문자의 언어를 알 수 없으므로 두 언어를 함께 쓴다.
+const blockHTML = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>%d 요청 차단 · Request blocked</title>
 <style>body{font-family:system-ui,sans-serif;background:#0f1117;color:#e6e9ef;display:grid;place-items:center;height:100vh;margin:0}
 .c{max-width:460px;padding:36px;border:1px solid #2a2f3b;border-radius:14px;background:#171a22}
-h1{margin:0 0 8px;font-size:22px;color:#ff6b6b}p{color:#a3abba;line-height:1.6}code{background:#222734;padding:2px 8px;border-radius:6px;color:#fff}</style>
-</head><body><div class="c"><h1>⛔ 요청이 차단되었습니다</h1>
-<p>보안 정책에 따라 이 요청은 MyWAF 웹 방화벽에서 차단되었습니다 (HTTP %d).</p>
-<p>문의 시 이벤트 ID 를 알려 주세요.<br><code>%s</code></p><p style="font-size:12px">%s</p></div></body></html>`
+h1{margin:0 0 8px;font-size:22px;color:#ff6b6b}h1 small{display:block;font-size:15px;font-weight:600;color:#e6e9ef;opacity:.8}p{color:#a3abba;line-height:1.6}p.en{font-size:13px;margin-top:-6px}code{background:#222734;padding:2px 8px;border-radius:6px;color:#fff}</style>
+</head><body><div class="c"><h1>⛔ 요청이 차단되었습니다<small>Your request was blocked</small></h1>
+<p>보안 정책에 따라 이 요청은 MyWAF 웹 방화벽에서 차단되었습니다 (HTTP %[2]d).</p>
+<p class="en">This request was blocked by the MyWAF web application firewall under its security policy (HTTP %[2]d).</p>
+<p>문의 시 이벤트 ID 를 알려 주세요. · Please quote this event ID if you contact us.<br><code>%[3]s</code></p><p style="font-size:12px">%[4]s</p></div></body></html>`
 
 func blockPage(rw http.ResponseWriter, status int, id string) {
 	if id == "" {
